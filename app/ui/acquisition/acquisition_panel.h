@@ -6,6 +6,7 @@
 #define ACQUISITION_PANEL_H
 
 #include "db/detection_record.h"
+#include "device/scan/scan_state.h"
 #include "ois/ois_types.h"
 #include "recipe/recipe_params.h"
 
@@ -13,6 +14,7 @@
 
 class RecipeBridge;
 class DetectorBridge;
+class ScanBridge;
 class RecordBridge;
 class OisBridge;
 
@@ -36,6 +38,7 @@ public:
 
     void stopAcquisition();
     DetectorBridge *detectorBridge() const { return m_detectorBridge; }
+    ScanBridge *scanBridge() const { return m_scanBridge; }
 
 signals:
     void acquisitionStarted();
@@ -51,6 +54,9 @@ private slots:
     void onOisDownloadDone(const cbct::OisDownloadResult &result);
     void onOisProgress(int framesDone, int framesTotal, qint64 bytes);
     void onOisFailed(const QString &message);
+    void onScanStateChanged(int state);
+    void onScanFinished();
+    void onScanFault(int code, const QString &text);
 
 private:
     void setupRecordsTable();
@@ -72,8 +78,11 @@ private:
     Ui::AcquisitionPanel *ui;
     RecipeBridge *m_recipeBridge = nullptr;
     DetectorBridge *m_detectorBridge = nullptr;
+    ScanBridge *m_scanBridge = nullptr;     ///< 扫描编排门面
     RecordBridge *m_recordBridge = nullptr; ///< 检测记录读写桥
     OisBridge *m_oisBridge = nullptr;       ///< OIS 服务器桥接
+    int m_lastFrames = 0;            ///< 本次扫描实际帧数
+    bool m_scanRecordWritten = false; ///< 一次扫描只写一条记录
     QString m_currentRecipeName;
     QString m_currentRecipeId;              ///< 当前配方 id（入库用）
 

@@ -1,6 +1,8 @@
 #ifndef ACQUISITION_IMAGE_PANEL_H
 #define ACQUISITION_IMAGE_PANEL_H
 
+#include "device/image/projection_frame.h"
+
 #include <QImage>
 #include <QWidget>
 
@@ -15,8 +17,8 @@ class AcquisitionImagePanel;
  * @class AcquisitionImagePanel
  * @brief 右侧 stack 页：2D 投影预览
  *
- * 消费模型：定时从 FrameMailbox tryPop，不必与采集严格同步；
- * 显示略慢时靠队列缓冲（见 FrameMailbox 背压）。
+ * 消费模型：定时从显示通道 tryPop（DropOldest，不反压采集）。
+ * 像素是原始 uint16，**8bit 拉伸在这里做**（core 不再提前转 QImage）。
  */
 class AcquisitionImagePanel : public QWidget
 {
@@ -28,25 +30,35 @@ public:
 
     void setDetectorBridge(DetectorBridge *bridge); ///< 由 MainWindow 注入
 
+    /// 本次计划帧数（用于进度显示）
+    void setExpectedFrames(int total);
+    /// 扫描进度（度），由状态机实测角度驱动
+    void setScanProgress(double doneDeg, double spanDeg);
+
 public slots:
-    void startPolling(); ///< 开始定时取帧
-    void stopPolling();  ///< 停止取帧
-    void onAcquisitionFinished();                 ///< 抽干队列剩余帧后显示完成
+    void startPolling();
+    void stopPolling();
+    void onAcquisitionFinished();
     void onAcquisitionError(const QString &message);
-    void resetDisplay();                           ///< 切页时清空画面
+    void resetDisplay();
 
 signals:
-    void stopRequested(); ///< 用户点了「停止」
+    void stopRequested();
 
 private slots:
-    void onPollTimer(); ///< 33ms：尝试弹一帧并显示
+    void onPollTimer();
 
 private:
-    void showFrame(const QImage &frame, int index, int total, double angleDeg);
+    void showFrame(const cbct::FrameRef &frame);
+    static QImage toGrayscale8(const cbct::ProjectionFrame &frame);
 
     Ui::AcquisitionImagePanel *ui;
-    DetectorBridge *m_bridge = nullptr; ///< 帧队列入口（ClientCore::frameMailbox）
-    QTimer *m_pollTimer = nullptr;      ///< UI 取帧定时器；空则不显示
+    DetectorBridge *m_bridge = nullptr;
+    QTimer *m_pollTimer = nullptr;
+    int m_expectedFrames = 0;
+    double m_progressDeg = 0.0;
+    double m_spanDeg = 360.0;
+    int m_shown = 0;
 };
 
 #endif // ACQUISITION_IMAGE_PANEL_H

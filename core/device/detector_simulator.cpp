@@ -2,46 +2,82 @@
 
 #include "common/log_service.h"
 
+#include <QDateTime>
+#include <memory>
+
 namespace cbct {
+
+namespace {
+
+int64_t nowMs()
+{
+    return QDateTime::currentMSecsSinceEpoch();
+}
+
+} // namespace
 
 DetectorSimulator::DetectorSimulator(QObject *parent)
     : QObject(parent)
 {
-    // 定时器作为 this 的子对象：moveToThread 时一起到工作线程
+    // 定时器作为子对象，moveToThread 时一起进工作线程
     m_timer = new QTimer(this);
-    m_timer->setTimerType(Qt::CoarseTimer); // 不必高精度，30fps 级别足够
+    m_timer->setTimerType(Qt::PreciseTimer);
     connect(m_timer, &QTimer::timeout, this, &DetectorSimulator::onTick);
 }
 
-void DetectorSimulator::setFrameMailbox(FrameMailbox *mailbox)
+DetectorSimulator::~DetectorSimulator()
 {
-    m_mailbox = mailbox;
+    if (m_timer) {
+        m_timer->stop();
+    }
 }
 
-int DetectorSimulator::frameCount() const
+void DetectorSimulator::setState(DetectorState state)
 {
-    return m_sequence.frameCount();
+    if (m_state == state) {
+        return;
+    }
+    m_state = state;
+    emit stateChanged(static_cast<int>(state));
 }
 
-bool DetectorSimulator::beginAcquisition(const DetectorParams &params, const QString &projectionDir)
+void DetectorSimulator::fail(const QString &message)
 {
-    m_lastBeginOk = false;
+    m_lastError = message;
+    CBCT_LOG_ERROR("device", message.toStdString());
+    if (m_timer) {
+        m_timer->stop();
+    }
+    setState(DetectorState::Error);
+    emit errorOccurred(message);
+}
+
+bool DetectorSimulator::beginAcquisition(const cbct::DetectorParams &params,
+                                         const QString &projectionDir,
+                                         const cbct::DetectorRunParams &run)
+{
     m_lastError.clear();
 
     if (m_state == DetectorState::Running) {
         m_lastError = QStringLiteral("采集进行中");
         return false;
     }
-    // 校验配方里的平板参数是否可用于本次模拟
-    if (params.width <= 0 || params.height <= 0 || params.frameRateFps <= 0) {
-        m_lastError = QStringLiteral("平板参数非法");
+    if (params.frameRateFps <= 0) {
+        m_lastError = QStringLiteral("平板帧率非法");
+        return false;
+    }
+    if (!m_sink) {
+        m_lastError = QStringLiteral("帧出口未配置");
+        return false;
+    }
+    if (!m_pool) {
+        m_lastError = QStringLiteral("缓冲池未配置");
         return false;
     }
 
     setState(DetectorState::ApplyingParams);
     m_params = params;
-    // 帧率 → 定时器间隔；例如 30fps → 33ms
-    m_intervalMs = qMax(1, 1000 / params.frameRateFps);
+    m_run = run;
 
     setState(DetectorState::Initializing);
     QString localError;
@@ -49,33 +85,34 @@ bool DetectorSimulator::beginAcquisition(const DetectorParams &params, const QSt
         fail(localError);
         return false;
     }
-    // 16bit 原始帧缓冲：宽*高 个 uint16，全程复用
-    m_frameBuffer.resize(m_sequence.width() * m_sequence.height());
-    m_nextIndex = 0;
 
-    if (!m_mailbox) {
-        fail(QStringLiteral("帧队列未配置"));
+    // 池块尺寸必须与数据源一致，否则读帧会落在错误步长上
+    if (m_pool->width() != m_sequence.width() || m_pool->height() != m_sequence.height()) {
+        fail(QStringLiteral("缓冲池尺寸(%1x%2)与投影数据(%3x%4)不一致")
+                 .arg(m_pool->width())
+                 .arg(m_pool->height())
+                 .arg(m_sequence.width())
+                 .arg(m_sequence.height()));
         return false;
     }
-    m_mailbox->reopen(); // 复位 aborted，清空残留帧
+
+    m_nextIndex = 0;
+    m_produced = 0;
 
     setState(DetectorState::Running);
-    m_timer->start(m_intervalMs);
-    m_lastBeginOk = true;
-    CBCT_LOG_INFO("device", "开始采集 dir={} frames={} intervalMs={}",
-                  projectionDir.toStdString(),
-                  m_sequence.frameCount(),
-                  m_intervalMs);
+    m_timer->start(qMax(1, m_run.intervalMs));
+
+    CBCT_LOG_INFO("device", "平板开始出帧 dir={} frames={} interval={}ms",
+                  projectionDir.toStdString(), m_sequence.frameCount(), m_run.intervalMs);
     return true;
 }
 
 void DetectorSimulator::endAcquisition()
 {
-    CBCT_LOG_INFO("device", "结束采集 state={} nextIndex={}",
-                  static_cast<int>(m_state), m_nextIndex);
-    m_timer->stop();
-    if (m_mailbox) {
-        m_mailbox->abort();
+    CBCT_LOG_INFO("device", "平板停止出帧 state={} produced={}", static_cast<int>(m_state),
+                  m_produced);
+    if (m_timer) {
+        m_timer->stop();
     }
     if (m_state == DetectorState::Running || m_state == DetectorState::Initializing) {
         setState(DetectorState::Idle);
@@ -88,94 +125,65 @@ void DetectorSimulator::onTick()
         m_timer->stop();
         return;
     }
-    if (!nextFrame()) {
-        // 正常读完全部帧 → Finished；失败时 nextFrame 内已 fail()
+    if (!produceFrame()) {
         m_timer->stop();
         if (m_state == DetectorState::Running) {
-            CBCT_LOG_INFO("device", "全部帧发送完成 total={}", m_sequence.frameCount());
+            CBCT_LOG_INFO("device", "平板全部帧发完 total={}", m_sequence.frameCount());
             setState(DetectorState::Finished);
             emit finished();
         }
     }
 }
 
-void DetectorSimulator::setState(DetectorState s)
-{
-    if (m_state == s) {
-        return;
-    }
-    CBCT_LOG_DEBUG("device", "状态 {} -> {}", static_cast<int>(m_state), static_cast<int>(s));
-    m_state = s;
-    emit stateChanged(static_cast<int>(s));
-}
-
-void DetectorSimulator::fail(const QString &message)
-{
-    m_lastError = message;
-    CBCT_LOG_ERROR("device", message.toStdString());
-    m_timer->stop();
-    setState(DetectorState::Error);
-    emit errorOccurred(message);
-}
-
-bool DetectorSimulator::nextFrame()
+bool DetectorSimulator::produceFrame()
 {
     const int total = m_sequence.frameCount();
     if (m_nextIndex >= total) {
-        return false; // 没有更多帧
+        return false;
+    }
+    if (m_run.maxFrames > 0 && m_produced >= m_run.maxFrames) {
+        return false; // 本次计划帧数已达成
     }
 
+    // 取池块：池空则等待（全局背压点），超时视为下游异常
+    auto block = m_pool->acquire(m_run.poolTimeoutMs);
+    if (!block) {
+        fail(QStringLiteral("帧缓冲池耗尽（下游处理不过来）"));
+        return false;
+    }
+
+    const uint32_t seq = static_cast<uint32_t>(m_nextIndex);
     QString error;
-    if (!m_sequence.readFrame(m_nextIndex, m_frameBuffer, &error)) {
+    if (!m_sequence.readFrame(m_nextIndex, block->pixels.data(), block->pixels.size(), &error)) {
         fail(error);
         return false;
     }
 
-    // ---- 16bit → 8bit 显示用灰度 ----
-    // lo/hi：本帧像素最小/最大值，用于线性拉伸到 0..255
-    uint16_t lo = 0xFFFF;
-    uint16_t hi = 0;
-    for (uint16_t v : m_frameBuffer) {
-        if (v < lo) {
-            lo = v;
-        }
-        if (v > hi) {
-            hi = v;
-        }
+    int32_t angleMilliDeg = 0;
+    bool fromPlc = false;
+    if (m_angleLookup) {
+        fromPlc = m_angleLookup(seq, &angleMilliDeg);
     }
-    const uint16_t span = (hi > lo) ? static_cast<uint16_t>(hi - lo) : 1;
-
-    QImage image(m_sequence.width(), m_sequence.height(), QImage::Format_Grayscale8);
-    uchar *bits = image.bits();
-    const int stride = image.bytesPerLine(); // QImage 行可能有对齐填充
-    const int w = m_sequence.width();
-    const int h = m_sequence.height();
-    for (int y = 0; y < h; ++y) {
-        const uint16_t *row = m_frameBuffer.constData() + y * w;
-        uchar *out = bits + y * stride;
-        for (int x = 0; x < w; ++x) {
-            out[x] = static_cast<uchar>(((row[x] - lo) * 255u) / span);
-        }
+    const double angleDeg =
+        fromPlc ? static_cast<double>(angleMilliDeg) / 1000.0
+                : m_run.fallbackStartAngleDeg + static_cast<double>(seq) * m_run.fallbackStepDeg;
+    if (!fromPlc && seq < 3) {
+        CBCT_LOG_DEBUG("device", "帧 {} 角度取配方推算值 {:.3f}", seq, angleDeg);
     }
 
-    ProjectionFrame frame;
-    frame.image = std::move(image);
-    frame.index = m_nextIndex;
-    frame.total = total;
-    frame.angleDeg = m_sequence.gantryAngleDeg(m_nextIndex);
-    if (m_nextIndex == 0 || m_nextIndex == total - 1) {
-        CBCT_LOG_DEBUG("device", "出帧 index={} total={} angle={:.2f}",
-                       m_nextIndex, total, frame.angleDeg);
-    }
+    auto frame = std::make_shared<ProjectionFrame>();
+    frame->seq = seq;
+    frame->timestampMs = nowMs();
+    frame->angleDeg = angleDeg;
+    frame->angleFromPlc = fromPlc;
+    frame->buffer = block; // shared_ptr<FrameBuffer> → shared_ptr<const FrameBuffer>
+
     ++m_nextIndex;
+    ++m_produced;
 
-    if (m_mailbox) {
-        // 队列满时此处阻塞 → UI 跟得上才继续读下一帧（背压）
-        m_mailbox->push(std::move(frame));
-        if (m_state != DetectorState::Running) {
-            return false; // push 期间被 endAcquisition 停掉
-        }
-    }
+    // Block 策略：队列满则阻塞在此，形成采集侧背压
+    m_sink->push(FrameRef(frame));
+    emit frameProduced(seq);
     return true;
 }
 

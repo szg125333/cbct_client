@@ -5,6 +5,7 @@
 #include "bridge/ois_bridge.h"
 #include "bridge/record_bridge.h"
 #include "bridge/recipe_bridge.h"
+#include "bridge/scan_bridge.h"
 #include "client_core.h"
 #include "common/app_paths.h"
 #include "common/log_service.h"
@@ -28,6 +29,7 @@ AcquisitionPanel::AcquisitionPanel(QWidget *parent)
     , ui(new Ui::AcquisitionPanel)
     , m_recipeBridge(new RecipeBridge(this))
     , m_detectorBridge(new DetectorBridge(this))
+    , m_scanBridge(new ScanBridge(this))
     , m_recordBridge(new RecordBridge(this))
     , m_oisBridge(new OisBridge(this))
 {
@@ -55,25 +57,28 @@ AcquisitionPanel::AcquisitionPanel(QWidget *parent)
     connect(ui->btnStart, &QPushButton::clicked,
             this, &AcquisitionPanel::onStartClicked);
 
-    // ---- 采集结束 → 写库 → 等 recordsUpdated 刷表 ----
-    connect(m_detectorBridge, &DetectorBridge::acquisitionFinished,
-            this, [this](int total) {
-                persistAndRefresh(makeRecord(tr("成功"), tr("共 %1 帧").arg(total), total));
-                ui->btnStart->setEnabled(true);
-                ui->lbDeviceStatus->setText(tr("设备状态：空闲（模拟）"));
-                emit acquisitionFinished(total, m_currentRecipeName);
-            });
+    // ---- 扫描状态机 → 设备状态显示；收尾 → 写库刷表 ----
+    connect(m_scanBridge, &ScanBridge::stateChanged,
+            this, &AcquisitionPanel::onScanStateChanged);
+    connect(m_scanBridge, &ScanBridge::scanFinished,
+            this, &AcquisitionPanel::onScanFinished);
+    connect(m_scanBridge, &ScanBridge::faultRaised,
+            this, &AcquisitionPanel::onScanFault);
 
+    // ---- 状态机动作 → 平板启停（此前缺失，Acquiring 时无人启动平板）----
+    connect(m_scanBridge, &ScanBridge::detectorStartRequested, this, [this]() {
+        QString error;
+        if (!m_detectorBridge->startWithRecipe(m_scanBridge->recipe(), &error)) {
+            m_scanBridge->reportDetectorFailure(error);
+        }
+    });
+    connect(m_scanBridge, &ScanBridge::detectorStopRequested,
+            m_detectorBridge, &DetectorBridge::stop);
+
+    // ---- 平板异常也单独提示（由状态机转成故障）----
     connect(m_detectorBridge, &DetectorBridge::acquisitionError,
             this, [this](const QString &err) {
-                persistAndRefresh(makeRecord(tr("失败"), err, 0));
-                ui->btnStart->setEnabled(true);
-                ui->lbDeviceStatus->setText(tr("设备状态：错误"));
-            });
-
-    connect(m_detectorBridge, &DetectorBridge::stateText,
-            this, [this](const QString &text) {
-                ui->lbDeviceStatus->setText(tr("设备状态：%1").arg(text));
+                ui->lbDeviceStatus->setText(tr("设备状态：平板异常 - %1").arg(err));
             });
 
     // ClientCore::initialize 会打开 SQLite；失败经 databaseError 提示
@@ -149,19 +154,13 @@ void AcquisitionPanel::onStartClicked()
     m_currentRecipeId = recipe.id;
     m_currentRecipeName = recipe.name;
 
-    emit acquisitionStarted();
+    m_lastFrames = 0;
+    m_scanRecordWritten = false;
 
-    QString error;
-    if (!m_detectorBridge->startWithRecipe(recipe, &error)) {
-        CBCT_LOG_ERROR("ui", "启动采集失败: {}", error.toStdString());
-        persistAndRefresh(makeRecord(tr("失败"), error, 0));
-        ui->lbDeviceStatus->setText(tr("设备状态：错误"));
-        emit acquisitionFinished(0, m_currentRecipeName);
-        return;
-    }
-
-    CBCT_LOG_INFO("ui", "采集启动成功 recipe={}", recipe.name.toStdString());
+    // 交给扫描状态机：Preparing（下发参数 + 预检）→ Ready → Acquiring
+    m_scanBridge->startScan(recipe);
     ui->btnStart->setEnabled(false);
+    ui->lbDeviceStatus->setText(tr("设备状态：准备中"));
 }
 
 void AcquisitionPanel::onStopClicked()
@@ -172,8 +171,7 @@ void AcquisitionPanel::onStopClicked()
 void AcquisitionPanel::stopAcquisition()
 {
     CBCT_LOG_INFO("ui", "用户停止采集");
-    m_detectorBridge->stop();
-    ui->btnStart->setEnabled(true);
+    m_scanBridge->stopScan();
 }
 
 void AcquisitionPanel::updateSummaryFromSelection()
@@ -381,4 +379,61 @@ void AcquisitionPanel::onOisFailed(const QString &message)
     ui->btnDownload->setEnabled(true);
     ui->lbOisStatus->setText(tr("OIS：失败 %1").arg(message));
     CBCT_LOG_ERROR("ui", "OIS 失败: {}", message.toStdString());
+}
+
+void AcquisitionPanel::onScanStateChanged(int state)
+{
+    const auto scanState = static_cast<cbct::ScanState>(state);
+    ui->lbDeviceStatus->setText(tr("设备状态：%1").arg(cbct::scanStateText(scanState)));
+
+    switch (scanState) {
+    case cbct::ScanState::Acquiring:
+        ui->btnStart->setEnabled(false);
+        emit acquisitionStarted(); // 切到 2D 页并开始拉帧
+        break;
+    case cbct::ScanState::Idle:
+        ui->btnStart->setEnabled(true);
+        break;
+    case cbct::ScanState::Fault:
+    case cbct::ScanState::Stopping:
+        ui->btnStart->setEnabled(false);
+        break;
+    default:
+        break;
+    }
+
+    // 收尾一次就落一条检测记录（Fault / Finished / 回到 Idle 均可触发）
+    const bool terminal = (scanState == cbct::ScanState::Fault
+                           || scanState == cbct::ScanState::Idle);
+    if (terminal && !m_scanRecordWritten) {
+        const cbct::ScanSummary summary = m_scanBridge->summary();
+        if (summary.valid) {
+            m_scanRecordWritten = true;
+            m_lastFrames = static_cast<int>(summary.framesReceived);
+            const bool ok = (summary.faultCode == 0);
+            const QString note =
+                tr("帧 %1/%2，掉帧 %3，角度 %4°~%5°%6")
+                    .arg(summary.framesReceived)
+                    .arg(summary.framesExpected)
+                    .arg(summary.droppedFrames)
+                    .arg(summary.firstAngleDeg, 0, 'f', 1)
+                    .arg(summary.lastAngleDeg, 0, 'f', 1)
+                    .arg(ok ? QString()
+                            : QStringLiteral("，故障 %1").arg(cbct::scanFaultText(summary.faultCode)));
+            persistAndRefresh(makeRecord(ok ? tr("成功") : tr("失败"), note, m_lastFrames));
+            emit acquisitionFinished(m_lastFrames, m_currentRecipeName);
+        }
+    }
+}
+
+void AcquisitionPanel::onScanFinished()
+{
+    ui->lbDeviceStatus->setText(tr("设备状态：空闲"));
+    ui->btnStart->setEnabled(true);
+}
+
+void AcquisitionPanel::onScanFault(int code, const QString &text)
+{
+    CBCT_LOG_ERROR("ui", "扫描故障 {}：{}", code, text.toStdString());
+    ui->lbDeviceStatus->setText(tr("设备状态：故障 - %1").arg(text));
 }

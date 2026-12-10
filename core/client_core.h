@@ -17,9 +17,14 @@ namespace cbct {
 
 class RecipeManager;      ///< 配方管理（JSON 持久化）
 class DetectorSimulator;  ///< 平板采集模拟器（工作线程）
-class FrameMailbox;       ///< 采集帧有界队列
+class BufferPool;         ///< 帧缓冲池（预分配复用）
+class ImageDispatcher;    ///< 图像分发线程（显示/算法/落盘三路 fan-out）
+class FrameAnalyzerStub;  ///< 在线逐帧分析（模拟实现）
+class AnalyzerRunner;     ///< 分析线程
+class ProjectionWriter;   ///< 实时落盘线程
 class DatabaseService;    ///< SQLite 服务（db 工作线程）
 class OisService;         ///< OIS 影像服务器客户端（ois-worker 线程）
+class PlcClient;          ///< 云端 PLC 客户端 + 扫描状态机（plc-worker 线程）
 
 /**
  * @class ClientCore
@@ -48,9 +53,13 @@ public:
 
     RecipeManager &recipeManager();
     DetectorSimulator &detector();
-    FrameMailbox &frameMailbox();
+    BufferPool &bufferPool();
+    ImageDispatcher &imageDispatcher();
+    FrameAnalyzerStub &analyzer();
+    ProjectionWriter &writer();
     DatabaseService &database();
     OisService &ois();
+    PlcClient &plc();
 
 signals:
     void ready();
@@ -61,9 +70,15 @@ private:
 
     RecipeManager *m_recipeManager = nullptr;
     DetectorSimulator *m_detector = nullptr;
-    FrameMailbox *m_mailbox = nullptr;
+    BufferPool *m_pool = nullptr;          ///< 帧缓冲池
+    ImageDispatcher *m_dispatcher = nullptr; ///< 图像分发线程
+    FrameAnalyzerStub *m_analyzer = nullptr; ///< 在线分析（模拟）
+    AnalyzerRunner *m_runner = nullptr;      ///< 分析线程
+    ProjectionWriter *m_writer = nullptr;    ///< 实时落盘线程
     DatabaseService *m_database = nullptr; ///< SQLite 门面
     OisService *m_ois = nullptr;           ///< OIS 客户端
+    PlcClient *m_plc = nullptr;            ///< PLC 客户端 + 扫描编排
+    QThread *m_plcThread = nullptr;        ///< plc-worker 线程
     QThread *m_detectorThread = nullptr;
     QThread *m_oisThread = nullptr;        ///< OIS 工作线程
     bool m_initialized = false;

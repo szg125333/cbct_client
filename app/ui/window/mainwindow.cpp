@@ -6,6 +6,7 @@
 #include "acquisition_panel.h"
 #include "acquisition_image_panel.h"
 #include "bridge/detector_bridge.h"
+#include "bridge/scan_bridge.h"
 #include "bridge/dicom_bridge.h"
 #include "common/log_service.h"
 
@@ -41,6 +42,22 @@ const std::array<ModeBinding, 10> kModeBindings = {{
 }};
 
 }  // namespace
+
+namespace {
+/// 扫描角度跨度（度）；起止同角视为整圈
+double scanSpanDeg(const cbct::ScanConfig &cfg)
+{
+    double span = cfg.endAngleDeg - cfg.startAngleDeg;
+    while (span < 0.0) {
+        span += 360.0;
+    }
+    if (span < 0.001) {
+        span = 360.0;
+    }
+    return span;
+}
+
+} // namespace
 
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
@@ -195,12 +212,15 @@ MainWindow::MainWindow(QWidget *parent)
         // 采集结束：状态栏提示，并切回三视图（视图菜单将来也可手动切）
         connect(panel, &AcquisitionPanel::acquisitionFinished,
                 this, [this](int total, const QString &name) {
+                    // 先抽干显示队列再切页，否则最后几帧渲染在已隐藏的页上
+                    ui->acquisitionImagePanel->onAcquisitionFinished();
+                    ui->acquisitionImagePanel->stopPolling();
                     statusBar()->showMessage(
-                        tr("采集完成：%1（%2 帧）").arg(name).arg(total), 5000);
+                        tr("采集结束：%1（%2 帧）").arg(name).arg(total), 5000);
                     showThreeView();
                 });
 
-        // 帧队列（FrameMailbox）→ 2D 页定时 pull 显示
+        // 帧通道（分发器显示队列）→ 2D 页定时 pull 显示
         if (auto *bridge = panel->detectorBridge()) {
             ui->acquisitionImagePanel->setDetectorBridge(bridge);
 
@@ -208,18 +228,30 @@ MainWindow::MainWindow(QWidget *parent)
             connect(panel, &AcquisitionPanel::acquisitionStarted,
                     ui->acquisitionImagePanel, &AcquisitionImagePanel::startPolling);
 
-            connect(bridge, &DetectorBridge::acquisitionFinished,
-                    ui->acquisitionImagePanel, &AcquisitionImagePanel::onAcquisitionFinished);
-            connect(bridge, &DetectorBridge::acquisitionFinished,
-                    ui->acquisitionImagePanel, &AcquisitionImagePanel::stopPolling);
-
             connect(bridge, &DetectorBridge::acquisitionError,
                     ui->acquisitionImagePanel, &AcquisitionImagePanel::onAcquisitionError);
             connect(bridge, &DetectorBridge::acquisitionError,
                     ui->acquisitionImagePanel, &AcquisitionImagePanel::stopPolling);
+        }
 
-            connect(bridge, &DetectorBridge::stopped,
-                    ui->acquisitionImagePanel, &AcquisitionImagePanel::stopPolling);
+        // 扫描进度（实测角度）→ 2D 页进度条与帧计数
+        if (auto *scan = panel->scanBridge()) {
+            connect(scan, &ScanBridge::stateChanged, ui->acquisitionImagePanel,
+                    [this, scan](int state) {
+                        const auto scanState = static_cast<cbct::ScanState>(state);
+                        if (scanState == cbct::ScanState::Acquiring) {
+                            const cbct::ScanConfig &cfg = scan->config();
+                            ui->acquisitionImagePanel->setExpectedFrames(
+                                static_cast<int>(cfg.expectedFrames));
+                            ui->acquisitionImagePanel->setScanProgress(0.0, scanSpanDeg(cfg));
+                        }
+                    });
+            connect(scan, &ScanBridge::progressChanged, ui->acquisitionImagePanel,
+                    [this, scan]() {
+                        const cbct::ScanConfig &cfg = scan->config();
+                        ui->acquisitionImagePanel->setScanProgress(scan->progressDeg(),
+                                                                  scanSpanDeg(cfg));
+                    });
         }
     }
 
@@ -245,6 +277,8 @@ MainWindow::MainWindow(QWidget *parent)
 }
 
 namespace {
+
+
 /// 在工具栏里按 objectName 找 QToolButton
 QToolButton *findToolButton(MainToolbar *toolbar, const char *name)
 {

@@ -9,6 +9,7 @@
 #define CBCT_APP_PATHS_H
 
 #include <QString>
+#include <QtGlobal>
 
 namespace cbct {
 namespace paths {
@@ -19,6 +20,9 @@ extern const char kDeviceConfigFileName[];       ///< "device_config.json"（预
 extern const char kLogFileName[];                ///< "client.log"（预留）
 extern const char kDbFileName[];                 ///< "client.db"（SQLite 主库）
 extern const char kDefaultSimulatedProjectionDir[]; ///< 模拟投影默认目录
+extern const char kAcquisitionRootDir[];         ///< 采集落盘根目录
+extern const char kDefaultPlcHost[];             ///< PLC 默认主机
+extern const char kDefaultPlcPort[];             ///< PLC 默认端口
 
 /// 应用本地数据根目录（QStandardPaths::AppLocalDataLocation）
 /// 依赖 main 里设置的组织名 "CBCT" + 应用名 "CBCT Client"
@@ -36,6 +40,16 @@ bool ensureDirFor(const QString &filePath);
 
 /// OIS 下载根目录：项目 data/ois_downloads/{patient}/{study}/{series}/
 QString oisDownloadRootDir();
+
+/// 采集落盘根目录：项目 data/acquisitions/<时间戳>_<短id>/
+QString acquisitionRootDir();
+
+/**
+ * PLC（云端模拟器）连接参数。
+ * 优先级：环境变量 CBCT_PLC_HOST / CBCT_PLC_PORT → 默认 127.0.0.1:1502
+ */
+QString plcHost();
+quint16 plcPort();
 
 /**
  * 模拟投影数据目录（HIS 序列）。

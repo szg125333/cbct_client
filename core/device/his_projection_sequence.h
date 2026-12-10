@@ -48,6 +48,10 @@ public:
      */
     bool readFrame(int index, QVector<uint16_t> &buffer, QString *error = nullptr) const;
 
+    /// 直接读进调用方缓冲（省一次 4 MB memcpy）；容量不足直接失败
+    bool readFrame(int index, uint16_t *destination, std::size_t capacity,
+                   QString *error = nullptr) const;
+
     /// 龙门架角：优先用 JSON；否则 index * (360/frameCount)
     double gantryAngleDeg(int index) const;
 

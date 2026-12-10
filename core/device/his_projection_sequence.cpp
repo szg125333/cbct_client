@@ -164,6 +164,56 @@ bool HisProjectionSequence::readFrame(int index, QVector<uint16_t> &buffer, QStr
     return true;
 }
 
+bool HisProjectionSequence::readFrame(int index, uint16_t *destination, std::size_t capacity,
+                                     QString *error) const
+{
+    if (!destination) {
+        if (error) {
+            *error = QStringLiteral("目标缓冲为空");
+        }
+        return false;
+    }
+    if (index < 0 || index >= m_files.size()) {
+        if (error) {
+            *error = QStringLiteral("帧索引越界: %1").arg(index);
+        }
+        return false;
+    }
+
+    const std::size_t pixels =
+        static_cast<std::size_t>(m_width) * static_cast<std::size_t>(m_height);
+    if (capacity < pixels) {
+        if (error) {
+            *error = QStringLiteral("目标缓冲过小: 需要 %1 像素").arg(pixels);
+        }
+        return false;
+    }
+
+    QFile file(m_files.at(index));
+    if (!file.open(QIODevice::ReadOnly)) {
+        if (error) {
+            *error = QStringLiteral("无法打开帧: %1").arg(m_files.at(index));
+        }
+        return false;
+    }
+    if (!file.seek(m_headerSize)) {
+        if (error) {
+            *error = QStringLiteral("seek 失败: %1").arg(m_files.at(index));
+        }
+        return false;
+    }
+
+    const qint64 bytesNeeded = static_cast<qint64>(pixels * sizeof(uint16_t));
+    const qint64 got = file.read(reinterpret_cast<char *>(destination), bytesNeeded);
+    if (got != bytesNeeded) {
+        if (error) {
+            *error = QStringLiteral("帧数据不完整: %1").arg(m_files.at(index));
+        }
+        return false;
+    }
+    return true;
+}
+
 double HisProjectionSequence::gantryAngleDeg(int index) const
 {
     if (index >= 0 && index < m_angles.size()) {

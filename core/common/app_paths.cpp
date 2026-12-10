@@ -13,6 +13,9 @@ const char kLogFileName[] = "client.log";
 const char kDbFileName[] = "client.db";
 const char kDefaultSimulatedProjectionDir[] = "/home/szg/code/cbct_client/data/catphan";
 const char kOisDownloadRootDir[] = "/home/szg/code/cbct_client/data/ois_downloads";
+const char kAcquisitionRootDir[] = "/home/szg/code/cbct_client/data/acquisitions";
+const char kDefaultPlcHost[] = "127.0.0.1";
+const char kDefaultPlcPort[] = "1502";
 
 namespace {
 /// 运行时覆盖的投影目录；空表示未设置
@@ -48,6 +51,33 @@ QString databaseFilePath()
 QString oisDownloadRootDir()
 {
     return QString::fromLatin1(kOisDownloadRootDir);
+}
+
+QString acquisitionRootDir()
+{
+    return QString::fromLatin1(kAcquisitionRootDir);
+}
+
+QString plcHost()
+{
+    const QByteArray env = qgetenv("CBCT_PLC_HOST");
+    if (!env.isEmpty()) {
+        return QString::fromLocal8Bit(env);
+    }
+    return QString::fromLatin1(kDefaultPlcHost);
+}
+
+quint16 plcPort()
+{
+    const QByteArray env = qgetenv("CBCT_PLC_PORT");
+    if (!env.isEmpty()) {
+        bool ok = false;
+        const uint port = env.toUInt(&ok);
+        if (ok && port > 0 && port <= 65535) {
+            return static_cast<quint16>(port);
+        }
+    }
+    return static_cast<quint16>(QString::fromLatin1(kDefaultPlcPort).toUInt());
 }
 
 bool ensureDirFor(const QString &filePath)

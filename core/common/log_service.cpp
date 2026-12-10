@@ -72,6 +72,7 @@ bool LogService::initialize(const QString &exeDir, const QString &level)
         QStringLiteral("core"),
         QStringLiteral("bridge"),
         QStringLiteral("dicom"),
+        QStringLiteral("analysis"),
     };
 
     for (const QString &name : modules) {
