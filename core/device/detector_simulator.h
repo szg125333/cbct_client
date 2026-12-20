@@ -18,6 +18,7 @@
 #include "device/image/projection_frame.h"
 #include "recipe/recipe_params.h"
 
+#include <QElapsedTimer>
 #include <QObject>
 #include <QString>
 #include <QTimer>
@@ -80,6 +81,7 @@ private:
     DetectorRunParams m_run;
     HisProjectionSequence m_sequence;
     QTimer *m_timer = nullptr;
+    QElapsedTimer m_elapsed; ///< 用于按时间追赶应出帧数，避免 QTimer 丢 tick 后掉帧
     int m_nextIndex = 0;
     quint32 m_produced = 0;
     QString m_lastError;

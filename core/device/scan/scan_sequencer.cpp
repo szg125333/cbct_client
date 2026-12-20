@@ -450,9 +450,17 @@ void ScanSequencer::runState(const ScanInputs &in, ScanOutputs *outp)
         // 到达终止角 → 有序停止。
         // 只认进入 Acquiring 之后捕获的快照，否则第二圈可能拿着上一圈的
         // 终点角度立即停止。
+        // 必须等计划帧数全部收到再停：角度先到但平板/落盘还在追赶时，
+        // 提前停机只会保存一部分帧却标记成功。
         if (in.snap.valid && in.snap.capturedAtMs > m_stateEnteredMs && reachedEndAngle(st)) {
-            enterStopping(StopKind::Orderly, 0, in.nowMs, "reached_end", &out);
-            break;
+            const bool allFrames =
+                (m_cfg.expectedFrames == 0) || (in.framesReceived >= m_cfg.expectedFrames);
+            if (allFrames) {
+                enterStopping(StopKind::Orderly, 0, in.nowMs, "reached_end", &out);
+                break;
+            }
+            // 帧未齐：继续 Acquiring 让模拟平板补帧；若帧完全停摆，
+            // 由上方帧看门狗兜底进入故障停止。
         }
         break;
     }

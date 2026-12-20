@@ -98,6 +98,7 @@ bool DetectorSimulator::beginAcquisition(const cbct::DetectorParams &params,
 
     m_nextIndex = 0;
     m_produced = 0;
+    m_elapsed.start();
 
     setState(DetectorState::Running);
     m_timer->start(qMax(1, m_run.intervalMs));
@@ -125,13 +126,44 @@ void DetectorSimulator::onTick()
         m_timer->stop();
         return;
     }
-    if (!produceFrame()) {
-        m_timer->stop();
-        if (m_state == DetectorState::Running) {
-            CBCT_LOG_INFO("device", "平板全部帧发完 total={}", m_sequence.frameCount());
+
+    const int total = m_sequence.frameCount();
+    const int maxFrames = (m_run.maxFrames > 0)
+                              ? qMin(static_cast<int>(m_run.maxFrames), total)
+                              : total;
+    const qint64 interval = qMax(1, m_run.intervalMs);
+
+    // 按经过时间计算「应出帧数」并追赶：QTimer 在背压/IO 卡顿后会丢 tick，
+    // 只出 1 帧会永久落后，导致 20s 到终点时帧数不足（如 464/720）。
+    qint64 due = m_elapsed.elapsed() / interval;
+    if (due < 1) {
+        due = 1; // 首拍至少出 1 帧
+    }
+    if (due > maxFrames) {
+        due = maxFrames;
+    }
+
+    constexpr int kMaxCatchUpFramesPerTick = 4; // 避免单次 tick 长时间占住事件循环
+    int producedThisTick = 0;
+    while (m_produced < static_cast<quint32>(due) && producedThisTick < kMaxCatchUpFramesPerTick) {
+        if (!produceFrame()) {
+            if (m_state != DetectorState::Running) {
+                return; // produceFrame 内 fail() 已停表并上报错误
+            }
+            m_timer->stop();
+            CBCT_LOG_INFO("device", "平板全部帧发完 total={}", total);
             setState(DetectorState::Finished);
             emit finished();
+            return;
         }
+        ++producedThisTick;
+    }
+
+    if (m_state == DetectorState::Running && m_produced >= static_cast<quint32>(maxFrames)) {
+        m_timer->stop();
+        CBCT_LOG_INFO("device", "平板全部帧发完 total={}", total);
+        setState(DetectorState::Finished);
+        emit finished();
     }
 }
 
