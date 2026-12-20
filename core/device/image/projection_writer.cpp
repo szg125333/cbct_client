@@ -13,6 +13,7 @@
 #include <QMutexLocker>
 #include <QStorageInfo>
 
+#include <algorithm>
 #include <vector>
 
 #if defined(Q_OS_UNIX)
@@ -25,8 +26,14 @@ namespace {
 
 constexpr int kHeaderSize = 100;
 constexpr int kFsyncEveryFrames = 256;
-constexpr qint64 kBandwidthTestBytes = 256LL * 1024 * 1024; // 256 MB
+// 写带宽基准：单次测量在虚拟盘/共享盘上抖动很大（同一 256MB 可能测出 110~250 MB/s），
+// 改为预热一次 + 多轮取样取中位数，避免偶发低值误判落盘不可用。
+constexpr qint64 kBandwidthWarmupBytes = 16LL * 1024 * 1024;   // 16 MB 预热
+constexpr qint64 kBandwidthRoundBytes = 64LL * 1024 * 1024;    // 每轮 64 MB
+constexpr int kBandwidthRounds = 3;                            // 三轮取中位数
 constexpr int kBandwidthChunkBytes = 4 * 1024 * 1024;
+// 安全系数：实际扫描写队列有缓冲，实测持续写入略低于需求也能不丢帧完成。
+constexpr double kBandwidthSafetyFactor = 1.1;
 
 qint64 nowMs()
 {
@@ -127,38 +134,71 @@ WritePreflightResult ProjectionWriter::preflight(const QString &rootDir,
     }
 
     const std::vector<char> chunk(kBandwidthChunkBytes, 'A');
-    QElapsedTimer timer;
-    timer.start();
-    qint64 written = 0;
+
+    // 顺序写 bytes 字节并 fsync，返回 MB/s；失败返回 false
+    auto measureWrite = [&](qint64 bytes, double *mbps) -> bool {
+        if (!probe.resize(0) || !probe.seek(0)) {
+            return false;
+        }
+        QElapsedTimer timer;
+        timer.start();
+        qint64 written = 0;
+        while (written < bytes) {
+            const qint64 remain = bytes - written;
+            const qint64 toWrite = qMin<qint64>(static_cast<qint64>(chunk.size()), remain);
+            const qint64 n = probe.write(chunk.data(), toWrite);
+            if (n <= 0) {
+                return false;
+            }
+            written += n;
+        }
+        if (!probe.flush()) {
+            return false;
+        }
+#if defined(Q_OS_UNIX)
+        if (::fsync(probe.handle()) != 0) {
+            return false;
+        }
+#endif
+        const double seconds = qMax(0.001, timer.elapsed() / 1000.0);
+        *mbps = (static_cast<double>(bytes) / (1024.0 * 1024.0)) / seconds;
+        return true;
+    };
+
     bool writeOk = true;
-    while (written < kBandwidthTestBytes) {
-        const qint64 n = probe.write(chunk.data(), static_cast<qint64>(chunk.size()));
-        if (n <= 0) {
+    double warmupMbps = 0.0;
+    if (!measureWrite(kBandwidthWarmupBytes, &warmupMbps)) {
+        writeOk = false;
+    }
+
+    QVector<double> samples;
+    for (int i = 0; writeOk && i < kBandwidthRounds; ++i) {
+        double mbps = 0.0;
+        if (!measureWrite(kBandwidthRoundBytes, &mbps)) {
             writeOk = false;
             break;
         }
-        written += n;
+        samples.append(mbps);
     }
-    probe.flush();
-#if defined(Q_OS_UNIX)
-    ::fsync(probe.handle());
-#endif
     probe.close();
     QFile::remove(probePath);
 
-    if (!writeOk) {
+    if (!writeOk || samples.isEmpty()) {
         result.message = QStringLiteral("落盘目录写入失败（只读或权限不足）");
         return result;
     }
 
-    const double seconds = qMax(0.001, timer.elapsed() / 1000.0);
-    result.measuredMbps = (static_cast<double>(written) / (1024.0 * 1024.0)) / seconds;
+    std::sort(samples.begin(), samples.end());
+    result.measuredMbps = samples.at(samples.size() / 2); // 中位数
 
-    if (result.measuredMbps < result.requiredMbps * 1.3) {
-        result.message = QStringLiteral("写带宽不足：实测 %1 MB/s，需要 ≥ %2 MB/s（需求 %3 × 1.3）")
-                             .arg(result.measuredMbps, 0, 'f', 0)
-                             .arg(result.requiredMbps * 1.3, 0, 'f', 0)
-                             .arg(result.requiredMbps, 0, 'f', 0);
+    const double minRequiredMbps = result.requiredMbps * kBandwidthSafetyFactor;
+    if (result.measuredMbps < minRequiredMbps) {
+        result.message =
+            QStringLiteral("写带宽不足：实测 %1 MB/s，需要 ≥ %2 MB/s（需求 %3 × %4）")
+                .arg(result.measuredMbps, 0, 'f', 0)
+                .arg(minRequiredMbps, 0, 'f', 0)
+                .arg(result.requiredMbps, 0, 'f', 0)
+                .arg(kBandwidthSafetyFactor, 0, 'f', 1);
         return result;
     }
 
