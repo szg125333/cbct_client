@@ -14,7 +14,7 @@ const char kDbFileName[] = "client.db";
 const char kDefaultSimulatedProjectionDir[] = "/home/szg/code/cbct_client/data/catphan";
 const char kOisDownloadRootDir[] = "/home/szg/code/cbct_client/data/ois_downloads";
 const char kAcquisitionRootDir[] = "/home/szg/code/cbct_client/data/acquisitions";
-const char kDefaultPlcHost[] = "127.0.0.1";
+const char kDefaultPlcHost[] = "47.100.193.91";
 const char kDefaultPlcPort[] = "1502";
 
 namespace {
@@ -50,11 +50,19 @@ QString databaseFilePath()
 
 QString oisDownloadRootDir()
 {
+    const QByteArray env = qgetenv("CBCT_OIS_DOWNLOAD_DIR");
+    if (!env.isEmpty()) {
+        return QString::fromLocal8Bit(env);
+    }
     return QString::fromLatin1(kOisDownloadRootDir);
 }
 
 QString acquisitionRootDir()
 {
+    const QByteArray env = qgetenv("CBCT_ACQ_DIR");
+    if (!env.isEmpty()) {
+        return QString::fromLocal8Bit(env);
+    }
     return QString::fromLatin1(kAcquisitionRootDir);
 }
 

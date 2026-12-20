@@ -38,15 +38,15 @@ QString databaseFilePath();
 /// 写文件前确保父目录存在
 bool ensureDirFor(const QString &filePath);
 
-/// OIS 下载根目录：项目 data/ois_downloads/{patient}/{study}/{series}/
+/// OIS 下载根目录：环境变量 CBCT_OIS_DOWNLOAD_DIR → 默认项目 data/ois_downloads/
 QString oisDownloadRootDir();
 
-/// 采集落盘根目录：项目 data/acquisitions/<时间戳>_<短id>/
+/// 采集落盘根目录：环境变量 CBCT_ACQ_DIR → 默认项目 data/acquisitions/
 QString acquisitionRootDir();
 
 /**
  * PLC（云端模拟器）连接参数。
- * 优先级：环境变量 CBCT_PLC_HOST / CBCT_PLC_PORT → 默认 127.0.0.1:1502
+ * 优先级：环境变量 CBCT_PLC_HOST / CBCT_PLC_PORT → 默认 47.100.193.91:1502
  */
 QString plcHost();
 quint16 plcPort();
